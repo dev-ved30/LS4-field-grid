@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from astroplan.constraints import MoonSeparationConstraint
 from astropy import units as u
 from astropy.coordinates import NonRotationTransformationWarning, SkyCoord
 from astropy.time import Time
@@ -39,6 +40,9 @@ def visibility_at_slots(coords, starts, exposure_duration, constraints):
     """Check every constraint at the start and end of each proposed observation."""
     endpoints = np.column_stack((starts.mjd, (starts + exposure_duration).mjd)).ravel()
     times = Time(endpoints, format="mjd", scale="utc")
+    # astroplan caches alt/az keyed on times and target longitudes only, so pointings
+    # that differ only in Dec (the two dither phases) would share a stale entry.
+    vars(LS4).pop("_altaz_cache", None)
     allowed = np.logical_and.reduce([
         constraint(LS4, coords, times=times, grid_times_targets=True)
         for constraint in constraints
@@ -133,15 +137,28 @@ def validate_slews(obs_plan):
         previous = coord, end
 
 
-def plan_night(night_start, night_end, output_path, db_path=GRID_DB):
-    """Plan complete initial/dither pairs for one night, save the CSV, and update history."""
+def plan_night(night_start, night_end, output_path, db_path=GRID_DB, *, phase=None,
+               sole_share=sole_fraction, min_dec=None, constraints=None, repeat_offsets=(),
+               both_phases=False):
+    """Plan complete initial/dither pairs for one night, save the CSV, and update history.
+
+    The keyword options serve fixed plans that are reused on other nights (`ls4 templates`):
+    `min_dec` limits the fields, `sole_share=0` drops the SOLE preference, and each pair must
+    also be observable at the same offset from twilight on the nights `repeat_offsets` away
+    and, with `both_phases`, in both dither phases.
+    """
     grid = load_schedulable(db_path)
+    if min_dec is not None:
+        grid = grid[grid["dec_deg"] > min_dec.to_value(u.deg)].reset_index(drop=True)
     names = grid["Field Name"].to_numpy()
     programs = grid["program_id"].to_numpy()
     last_scheduled = grid["last_scheduled_mjd"].fillna(0).to_numpy(dtype=float)
-    phase = dither_phase(night_start)
-    constraints = night_constraints(night_start, night_end)
-    coords, dithers = pair_coords(grid["ra_deg"].to_numpy(), grid["dec_deg"].to_numpy(), phase)
+    phase = dither_phase(night_start) if phase is None else phase
+    constraints = night_constraints(night_start, night_end) if constraints is None else constraints
+    ra_deg, dec_deg = grid["ra_deg"].to_numpy(), grid["dec_deg"].to_numpy()
+    coords, dithers = pair_coords(ra_deg, dec_deg, phase)
+    checked = [pair_coords(ra_deg, dec_deg, p) for p in ((0, 1) if both_phases else (phase,))]
+    shifts = [0 * u.day, *repeat_offsets]
     unit_vectors = coords.cartesian.xyz.value.T
     used = np.zeros(len(grid), dtype=bool)
     rows = []
@@ -152,8 +169,9 @@ def plan_night(night_start, night_end, output_path, db_path=GRID_DB):
     sole_pairs = 0
     # SOLE fields are due again once most of their cadence has passed, and get
     # priority until they fill their share of the night's pair capacity.
-    sole_due = (programs == SOLE) & (night_start.mjd - last_scheduled >= 0.5 * sole_cadence.to_value(u.day))
-    sole_budget = int(sole_fraction * ((night_end - night_start) / (2 * exposure_duration)).decompose().value)
+    sole_due = ((programs == SOLE) & (sole_share > 0) &
+                (night_start.mjd - last_scheduled >= 0.5 * sole_cadence.to_value(u.day)))
+    sole_budget = int(sole_share * ((night_end - night_start) / (2 * exposure_duration)).decompose().value)
     sole_sets = np.full(len(grid), np.inf)
     if sole_due.any():
         # When each due field's last initial/dither pair can start, sampled every 10 minutes.
@@ -174,15 +192,17 @@ def plan_night(night_start, night_end, output_path, db_path=GRID_DB):
         offsets = np.arange(slots) * exposure_duration
         first_starts = current_time + offsets
         second_starts = first_starts + block_duration
-        first_ok = visibility_at_slots(coords, first_starts, exposure_duration, constraints)
-        second_ok = visibility_at_slots(dithers, second_starts, exposure_duration, constraints)
+        pair_ok = np.ones((len(grid), slots), dtype=bool)
+        for initial, dither in checked:
+            for shift in shifts:
+                pair_ok &= visibility_at_slots(initial, first_starts + shift, exposure_duration, constraints)
+                pair_ok &= visibility_at_slots(dither, second_starts + shift, exposure_duration, constraints)
         sidereal_degrees = first_starts.sidereal_time("mean", longitude=LS4.location.lon).deg
         first_observations = []
         second_observations = []
         last_choice = None
         last_second_end = None
         anchor = None
-        pair_ok = first_ok & second_ok
 
         for slot in range(slots):
             available = np.flatnonzero(pair_ok[:, slot] & ~used)
@@ -216,11 +236,13 @@ def plan_night(night_start, night_end, output_path, db_path=GRID_DB):
             # Program allocation is a preference among reachable fields; it
             # must not force a jump out of the current sky cluster, nor start
             # a SOLE cluster where too few fields remain to fill the block.
-            if sole_pairs < sole_budget:
+            if sole_share <= 0:
+                preferred = None
+            elif sole_pairs < sole_budget:
                 preferred = sole_due[available] & (fillable if anchor is None else True)
             else:
                 preferred = programs[available] != SOLE
-            if np.any(preferred):
+            if preferred is not None and np.any(preferred):
                 available = available[preferred]
                 slew_degrees = slew_degrees[preferred]
                 if anchor is None:
@@ -285,7 +307,9 @@ def plan_night(night_start, night_end, output_path, db_path=GRID_DB):
     pairs = complete_pairs(science_pointings(obs_plan))
     record_pairs(pairs["last_mjd"], db_path)
     assert len(pairs) == completed, "Only complete pairs should be recorded"
+    moon = [c.min for c in constraints if isinstance(c, MoonSeparationConstraint)]
+    moon_note = f"Moon limit {moon[0].to_value(u.deg):.1f} deg" if moon else "no Moon limit"
     print(f"Wrote {output_path}: {2 * completed} images in {completed} complete pairs "
           f"({sole_pairs} SOLE, budget {sole_budget}; dither phase {phase}; "
-          f"Moon limit {constraints[-1].min.to_value(u.deg):.1f} deg)")
+          f"{moon_note})")
     return obs_plan

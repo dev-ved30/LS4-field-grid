@@ -18,6 +18,7 @@ from ls4.config import EXTRAGALACTIC, SOLE, moon_separation_limit, night_constra
 from ls4.grid import fresh_db, load_grid_csv, load_history, program_ids  # noqa: E402
 from ls4.metrics import night_metrics  # noqa: E402
 from ls4.scheduler import dither_phase, night_window, pair_coords, plan_night  # noqa: E402
+from ls4.templates import build_campaign  # noqa: E402
 
 
 def test_short_night_schedules_valid_pairs():
@@ -98,3 +99,19 @@ if __name__ == "__main__":
     test_night_window_is_one_night()
     test_short_night_schedules_valid_pairs()
     print("ok")
+
+
+def test_template_plans_share_fields_and_swap_phase(tmp_path):
+    from ls4.scheduler import science_pointings
+
+    report = build_campaign(pd.Timestamp("2026-12-17").date(), 10, tmp_path)
+    plans = [science_pointings(pd.read_csv(tmp_path / f"templates_phase{p}.csv")) for p in (0, 1)]
+    assert list(plans[0]["target"]) == list(plans[1]["target"])
+    assert (plans[0]["start_time_mjd"].to_numpy() == plans[1]["start_time_mjd"].to_numpy()).all()
+    assert (plans[1]["dec"].to_numpy() > plans[0]["dec"].to_numpy()).all()
+    assert all("'phase': 1" in c for c in plans[1]["configuration"])
+    fields = pd.read_csv(tmp_path / "fields.csv")
+    assert len(fields) == len(plans[0]) // 2 and (fields["dec"] > -30).all()
+    # Repeated from twilight, both phases stay within the airmass limit every night.
+    assert len(report) == 10 and list(report["phase"][:2]) == [0, 1]
+    assert (report["max_airmass"] <= 1.6).all()

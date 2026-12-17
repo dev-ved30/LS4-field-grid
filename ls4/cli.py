@@ -9,6 +9,7 @@ Commands:
     viz         Interactive plot, coverage map, or GIFs for one plan
     export      Convert a plan CSV to the telescope's .obsplan format
     site        Build (and optionally serve) the observing-plan website
+    templates   Two fixed plans (one per dither phase) to repeat nightly for templates
 """
 
 import argparse
@@ -207,6 +208,17 @@ def cmd_export(args):
     write_obsplan(args.plan, args.output or f"{stamp}.obsplan")
 
 
+def cmd_templates(args):
+    from astropy import units as u
+
+    from ls4.templates import build_campaign
+
+    if args.nights < 1:
+        raise SystemExit("--nights must be positive")
+    out = args.output_dir or PLANS_DIR / f"templates_{args.start:%Y%m%d}"
+    build_campaign(args.start, args.nights, out, min_dec=args.min_dec * u.deg)
+
+
 def cmd_site(args):
     from ls4.website import build_site, serve
 
@@ -313,6 +325,14 @@ def build_parser():
     p.add_argument("--serve", action="store_true", help="Serve the site locally after building it")
     p.add_argument("--port", type=int, default=8000)
     p.set_defaults(func=cmd_site)
+
+    p = sub.add_parser("templates", help="Two fixed plans, one per dither phase, to repeat nightly")
+    p.add_argument("--start", type=date.fromisoformat, default=tonight(),
+                   help="First evening, YYYY-MM-DD (default: tonight at La Silla)")
+    p.add_argument("--nights", type=int, default=42, help="Nights the plans must work for (default: 42)")
+    p.add_argument("--min-dec", type=float, default=-30.0, help="Only fields north of this Dec (default: -30)")
+    p.add_argument("--output-dir", type=Path, help="Default: plans/templates_<start>/")
+    p.set_defaults(func=cmd_templates)
     return parser
 
 

@@ -28,6 +28,7 @@ Without installing, run the same commands from the repository root as `python -m
 | `ls4 simulate` | Schedule many nights on a fresh database (`--start`, `--nights`), or `--replay plans/` to re-plan saved nights and compare |
 | `ls4 build-grid` | Rebuild the grid CSV and database (`--force` required if the database exists) |
 | `ls4 site` | Build the observing-plan website in `outputs/site/` (`--releases` adds published nights, `--serve` previews it) |
+| `ls4 templates` | Two fixed plans, one per dither phase, to repeat nightly while building templates (`plans/templates_<start>/`) |
 
 Every command has `--help`.
 
@@ -59,6 +60,20 @@ Each run writes to `outputs/<name>/`: one CSV per night, an isolated `grid.db`,
 `summary.csv`, `REPORT.md`, `stats/`, and optional `gifs/`. The project
 database and saved plans are never modified. A replay also records the saved plan's
 metrics (`baseline_*` columns) next to the new ones.
+
+### Template campaign
+
+```bash
+ls4 templates --start 2026-12-17 --nights 42 --min-dec -30
+```
+
+Picks one night of fields north of `--min-dec` and writes two plans with the same fields in
+the same order, one per dither phase, to alternate nightly until each field has i, g, and z
+templates. The plans are scheduled on the first night with SOLE priority off and checked so
+that, started at evening twilight, both phases stay within the airmass limit on every night
+of the campaign. The Moon cannot be avoided by a fixed plan, so `nights.csv` lists the nights
+and pointings that come too close to it. The project database is not read or changed.
+`plans/templates_20261217/` is the current campaign.
 
 ### Observing-plan website
 
